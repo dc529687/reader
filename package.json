@@ -1,0 +1,11 @@
+{
+  "name": "reader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimalist speed reading trainer with smooth red-dot pacing and adaptive AI-generated prose on Cloudflare Workers.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}
