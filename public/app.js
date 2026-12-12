@@ -104,6 +104,7 @@ const state = {
   lines: [], // Array<{ startX, endX, y, startProgress, endProgress }>
   chunkProgress: 0, // [0, 1]
   activeLineIndex: -1,
+  stageOffsetY: 0,
   swapTimer: null,
   hopTimer: null,
   hudHideTimer: null,
@@ -247,10 +248,13 @@ function takeNextChunkWords(count) {
 // Render chunk words into DOM and measure exact visual line geometry
 function renderChunk(chunkTokens) {
   state.currentChunk = chunkTokens;
-  textSurfaceEl.classList.remove("single-line-centered");
   textSurfaceEl.innerHTML = "";
 
-  if (!chunkTokens.length) return;
+  if (!chunkTokens.length) {
+    state.lines = [];
+    updateStageVerticalOffset(0, { immediate: true });
+    return;
+  }
 
   const fragment = document.createDocumentFragment();
   let currentPid = null;
@@ -274,15 +278,8 @@ function renderChunk(chunkTokens) {
   });
 
   textSurfaceEl.appendChild(fragment);
-
-  // Check if everything sits on a single visual line; if so, center it cleanly
-  const firstMeasure = measureVisualLines();
-  if (firstMeasure.length === 1) {
-    textSurfaceEl.classList.add("single-line-centered");
-    state.lines = measureVisualLines();
-  } else {
-    state.lines = firstMeasure;
-  }
+  state.lines = measureVisualLines();
+  updateStageVerticalOffset(0, { immediate: true });
 }
 
 function measureVisualLines() {
@@ -293,26 +290,34 @@ function measureVisualLines() {
   const rawLines = [];
 
   for (const el of wordEls) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) continue;
+    // Use getClientRects() so even a long word wrapped across lines on a very narrow
+    // screen is tracked cleanly on each individual visual line.
+    const rects = Array.from(el.getClientRects()).filter(
+      (r) => r.width >= 0.5 && r.height >= 0.5
+    );
+    if (!rects.length) continue;
 
-    const left = rect.left - stageRect.left;
-    const right = rect.right - stageRect.left;
-    const top = rect.top - stageRect.top;
+    const wordShare = 1 / rects.length;
 
-    const prevLine = rawLines[rawLines.length - 1];
-    if (prevLine && Math.abs(top - prevLine.top) <= 10) {
-      prevLine.endX = Math.max(prevLine.endX, right);
-      prevLine.startX = Math.min(prevLine.startX, left);
-      prevLine.top = Math.min(prevLine.top, top);
-      prevLine.wordCount += 1;
-    } else {
-      rawLines.push({
-        startX: left,
-        endX: right,
-        top,
-        wordCount: 1,
-      });
+    for (const rect of rects) {
+      const left = rect.left - stageRect.left;
+      const right = rect.right - stageRect.left;
+      const top = rect.top - stageRect.top;
+
+      const prevLine = rawLines[rawLines.length - 1];
+      if (prevLine && Math.abs(top - prevLine.top) <= 10) {
+        prevLine.endX = Math.max(prevLine.endX, right);
+        prevLine.startX = Math.min(prevLine.startX, left);
+        prevLine.top = Math.min(prevLine.top, top);
+        prevLine.wordCount += wordShare;
+      } else {
+        rawLines.push({
+          startX: left,
+          endX: right,
+          top,
+          wordCount: wordShare,
+        });
+      }
     }
   }
 
@@ -339,7 +344,7 @@ function measureVisualLines() {
 
   // Blend word count and pixel width so horizontal glide speed feels uniform across lines
   // while preserving exact total duration = (totalWords / WPM) * 60s
-  const totalWords = processed.reduce((s, l) => s + l.wordCount, 0);
+  const totalWords = processed.reduce((s, l) => s + l.wordCount, 0) || 1;
   const totalWidth = processed.reduce((s, l) => s + l.width, 0) || 1;
 
   const weights = processed.map(
@@ -361,6 +366,46 @@ function measureVisualLines() {
       endProgress,
     };
   });
+}
+
+// Keep the active line comfortably centered vertically if a multi-line chunk exceeds a small viewport
+function updateStageVerticalOffset(lineIndex, { immediate = false } = {}) {
+  const H = appEl.clientHeight;
+  const S = stageEl.offsetHeight;
+  const topPad = Math.min(48, Math.max(24, Math.round(H * 0.12)));
+  const bottomPad = Math.min(72, Math.max(32, Math.round(H * 0.16)));
+
+  let offsetY = 0;
+  const isOverflowing = S > H - (topPad + bottomPad) && state.lines.length > 0;
+  appEl.classList.toggle("stage-overflowing", isOverflowing);
+
+  if (isOverflowing) {
+    const clampedIdx = clamp(lineIndex, 0, state.lines.length - 1);
+    const lineCenterY = state.lines[clampedIdx].y + 20;
+    const baseStageTop = (H - S) / 2;
+    const desired = S / 2 - lineCenterY;
+    const maxOffset = topPad - baseStageTop;
+    const minOffset = H - bottomPad - (baseStageTop + S);
+    offsetY = clamp(desired, minOffset, maxOffset);
+  }
+
+  if (Math.abs(offsetY - state.stageOffsetY) < 0.5 && !immediate) {
+    return;
+  }
+
+  state.stageOffsetY = offsetY;
+
+  if (immediate) {
+    stageEl.classList.add("no-scroll-transition");
+    stageEl.style.transform =
+      offsetY === 0 ? "" : `translate3d(0, ${offsetY.toFixed(1)}px, 0)`;
+    // Force style flush so subsequent line-change transitions animate smoothly
+    void stageEl.offsetHeight;
+    stageEl.classList.remove("no-scroll-transition");
+  } else {
+    stageEl.style.transform =
+      offsetY === 0 ? "" : `translate3d(0, ${offsetY.toFixed(1)}px, 0)`;
+  }
 }
 
 function positionDotAtProgress(progress, { allowHopBlink = true } = {}) {
@@ -385,12 +430,10 @@ function positionDotAtProgress(progress, { allowHopBlink = true } = {}) {
   const x = line.startX + (line.endX - line.startX) * localT;
   const y = line.y;
 
+  const lineChanged = state.activeLineIndex !== lineIndex;
+
   // Brief crisp opacity dip when wrapping to a new line so there's no diagonal smear
-  if (
-    allowHopBlink &&
-    state.activeLineIndex !== -1 &&
-    state.activeLineIndex !== lineIndex
-  ) {
+  if (allowHopBlink && state.activeLineIndex !== -1 && lineChanged) {
     pacerDotEl.classList.add("blink-hop");
     clearTimeout(state.hopTimer);
     state.hopTimer = setTimeout(() => {
@@ -399,6 +442,9 @@ function positionDotAtProgress(progress, { allowHopBlink = true } = {}) {
   }
 
   state.activeLineIndex = lineIndex;
+  if (lineChanged) {
+    updateStageVerticalOffset(lineIndex, { immediate: !allowHopBlink });
+  }
   pacerDotEl.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
   pacerDotEl.classList.add("visible");
 }
@@ -813,26 +859,26 @@ function bindEvents() {
     }
   });
 
-  // Keep dot pixel-aligned across resizes and late font loads
+  // Keep dot pixel-aligned and stage centered across any viewport/container resize or late font load
+  let remeasureRaf = null;
   const remeasure = () => {
-    if (!state.currentChunk.length) return;
-    textSurfaceEl.classList.remove("single-line-centered");
-    const measured = measureVisualLines();
-    if (measured.length === 1) {
-      textSurfaceEl.classList.add("single-line-centered");
+    if (remeasureRaf !== null) return;
+    remeasureRaf = requestAnimationFrame(() => {
+      remeasureRaf = null;
+      if (!state.currentChunk.length) return;
       state.lines = measureVisualLines();
-    } else {
-      state.lines = measured;
-    }
-    state.activeLineIndex = -1;
-    positionDotAtProgress(state.chunkProgress, { allowHopBlink: false });
+      state.activeLineIndex = -1;
+      positionDotAtProgress(state.chunkProgress, { allowHopBlink: false });
+    });
   };
 
-  let resizeTimer = null;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(remeasure, 60);
-  });
+  window.addEventListener("resize", remeasure, { passive: true });
+
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(remeasure);
+    ro.observe(appEl);
+    ro.observe(stageEl);
+  }
 
   if (document.fonts && typeof document.fonts.addEventListener === "function") {
     document.fonts.addEventListener("loadingdone", remeasure);
